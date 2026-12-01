@@ -114,8 +114,7 @@ FALLBACK_SPORT_KEYS = (
     "basketball_nba",
 )
 MAX_ODDS_REQUESTS_PER_RUN = 12
-MAX_FALLBACK_ODDS_REQUESTS_PER_RUN = 3
-MAX_STATISTICAL_PICKS_PER_DAY = 5
+MAX_STATISTICAL_PICKS_PER_DAY = 12
 TEAM_MATCH_HISTORY_LIMIT = 500
 FOOTBALL_DATA_MIN_REQUEST_INTERVAL = 6.1
 FOOTBALL_DATA_COMPETITIONS = {
@@ -1248,6 +1247,13 @@ def verify_statistical_picks(
                     market=pick.market,
                 )
             )
+            if all(
+                len(panel.selections) == 4
+                for panel in build_daily_panels(
+                    selections_by_date[match_date], {}
+                )
+            ):
+                break
     return selections_by_date, remaining, odds_requests
 
 
@@ -1255,12 +1261,10 @@ def fetch_fallback_selections(
     api_key: str,
     target_dates: list[date],
     now: datetime,
-    max_odds_requests: int = MAX_FALLBACK_ODDS_REQUESTS_PER_RUN,
+    max_odds_requests: int = MAX_ODDS_REQUESTS_PER_RUN,
 ) -> tuple[dict[date, list[Selection]], list[str], int]:
-    """Fetch free event lists and verify at most three matches using paid odds."""
-    odds_limit = max(
-        0, min(max_odds_requests, MAX_FALLBACK_ODDS_REQUESTS_PER_RUN)
-    )
+    """Fetch free event lists and verify a bounded number with paid odds."""
+    odds_limit = max(0, min(max_odds_requests, MAX_ODDS_REQUESTS_PER_RUN))
     sports = {
         key: sport
         for key, sport in active_sports(api_key).items()
@@ -2187,11 +2191,7 @@ def main() -> int:
         fallback_may_be_needed = (
             today in missing_dates and analyzed_by_date.get(today, 0) == 0
         )
-        odds_budget = (
-            MAX_FALLBACK_ODDS_REQUESTS_PER_RUN
-            if fallback_may_be_needed
-            else None
-        )
+        odds_budget = MAX_ODDS_REQUESTS_PER_RUN
         selections_by_date, remaining, odds_requests = verify_statistical_picks(
             api_key,
             statistical_picks,
@@ -2209,8 +2209,9 @@ def main() -> int:
         if fallback_dates:
             print(
                 "Mode de secours : recherche de matchs dans les compétitions "
-                "complémentaires (événements gratuits ; 3 vérifications de cotes "
-                "payantes maximum)."
+                f"complémentaires (événements gratuits ; jusqu’à "
+                f"{MAX_ODDS_REQUESTS_PER_RUN - odds_requests} vérifications de "
+                "cotes payantes restantes)."
             )
             fallback_selections, fallback_remaining, fallback_requests = (
                 fetch_fallback_selections(

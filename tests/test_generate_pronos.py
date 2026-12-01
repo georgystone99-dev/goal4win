@@ -410,7 +410,7 @@ class StatisticalAnalysisTests(unittest.TestCase):
 
         sleep.assert_called_once_with(5.1)
 
-    def test_verifies_only_the_five_top_matches_with_one_market_each(self):
+    def test_verifies_up_to_twelve_top_matches_with_one_market_each(self):
         day = date(2026, 11, 26)
         picks = [
             StatisticalPick(
@@ -426,7 +426,7 @@ class StatisticalAnalysisTests(unittest.TestCase):
                 point=None,
                 confidence=0.9 - index * 0.01,
             )
-            for index in range(6)
+            for index in reversed(range(14))
         ]
         events = [
             {
@@ -435,7 +435,7 @@ class StatisticalAnalysisTests(unittest.TestCase):
                 "away_team": f"Away {index}",
                 "commence_time": f"2026-11-26T17:{index:02d}:00Z",
             }
-            for index in range(6)
+            for index in range(14)
         ]
 
         def fake_api_get(path, params, api_key, retry_rate_limit=True):
@@ -472,9 +472,19 @@ class StatisticalAnalysisTests(unittest.TestCase):
             call for call in api_get.call_args_list
             if "/odds" in call.args[0]
         ]
-        self.assertEqual(len(selections[day]), 5)
-        self.assertEqual(odds_requests, 5)
-        self.assertEqual(len(odds_calls), 5)
+        self.assertEqual(len(selections[day]), 12)
+        self.assertEqual(odds_requests, 12)
+        self.assertEqual(len(odds_calls), 12)
+        self.assertEqual(
+            [call.args[0].rsplit("/", 2)[-2] for call in odds_calls],
+            [f"odds-{index}" for index in range(12)],
+        )
+        self.assertTrue(
+            all(
+                len(panel.selections) == 4
+                for panel in build_daily_panels(selections[day], {})
+            )
+        )
         self.assertTrue(
             all(call.args[1]["markets"] == "h2h" for call in odds_calls)
         )
@@ -500,7 +510,7 @@ class FallbackTests(unittest.TestCase):
                     f"2026-11-{26 if index < 2 else 27}T17:00:00Z"
                 ),
             }
-            for index in range(5)
+            for index in range(14)
         ]
         def fake_api_get(path, params, api_key, retry_rate_limit=True):
             if path.endswith("/events"):
@@ -524,24 +534,24 @@ class FallbackTests(unittest.TestCase):
             "generate_pronos.api_get", side_effect=fake_api_get
         ) as api_get:
             selections, remaining, request_count = fetch_fallback_selections(
-                "odds-key", days, now, max_odds_requests=10
+                "odds-key", days, now, max_odds_requests=20
             )
 
         odds_calls = [
             item for item in api_get.call_args_list
             if "/odds" in item.args[0]
         ]
-        self.assertEqual(request_count, 3)
-        self.assertEqual(len(odds_calls), 3)
+        self.assertEqual(request_count, 12)
+        self.assertEqual(len(odds_calls), 12)
         self.assertTrue(
             all(item.args[1]["markets"] == "h2h" for item in odds_calls)
         )
-        self.assertEqual(sum(map(len, selections.values())), 3)
+        self.assertEqual(sum(map(len, selections.values())), 12)
         self.assertEqual(set(selections), set(days))
         self.assertTrue(
             all(item.odds == 1.65 for day in selections.values() for item in day)
         )
-        self.assertEqual(remaining, ["10", "10", "10"])
+        self.assertEqual(remaining, ["10"] * 12)
 
     def test_main_triggers_fallback_when_a_day_has_no_statistical_matches(self):
         output = StringIO()
@@ -564,9 +574,9 @@ class FallbackTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         self.assertEqual(fallback.call_args.args[1], verify.call_args.args[2][:1])
-        self.assertEqual(verify.call_args.kwargs["max_odds_requests"], 3)
+        self.assertEqual(verify.call_args.kwargs["max_odds_requests"], 12)
         self.assertFalse(verify.call_args.kwargs["retry_rate_limit"])
-        self.assertEqual(fallback.call_args.kwargs["max_odds_requests"], 3)
+        self.assertEqual(fallback.call_args.kwargs["max_odds_requests"], 12)
         self.assertIn("Mode de secours", output.getvalue())
 
     def test_main_skips_fallback_when_pronostics_exist_today(self):
