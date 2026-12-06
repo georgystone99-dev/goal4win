@@ -29,8 +29,8 @@ TIMEZONE = ZoneInfo("Africa/Douala")
 MARKETS = ("h2h", "totals")
 API_REQUEST_DELAY = 1.2
 API_RATE_LIMIT_RETRY_DELAY = 3
-MIN_ODDS = 1.15
-MAX_ODDS = 1.65
+MIN_ODDS = 1.20
+MAX_ODDS = 1.60
 MIN_BOOKMAKERS = 3
 MIN_BASKETBALL_PROBABILITY = 0.75
 MAX_CONSENSUS_SPREAD = 0.06
@@ -71,6 +71,7 @@ SPORTS = {
     "soccer_belgium_first_div": ("Football", "First Division A"),
     "soccer_turkey_super_league": ("Football", "Süper Lig"),
     "soccer_efl_champ": ("Football", "Championship"),
+    "soccer_england_league1": ("Football", "League One"),
     "soccer_fa_cup": ("Football", "FA Cup"),
     "soccer_england_efl_cup": ("Football", "EFL Cup"),
     "soccer_italy_coppa_italia": ("Football", "Coppa Italia"),
@@ -78,6 +79,9 @@ SPORTS = {
     "soccer_germany_dfb_pokal": ("Football", "DFB-Pokal"),
     "soccer_france_coupe_de_france": ("Football", "Coupe de France"),
     "soccer_spl": ("Football", "Scottish Premiership"),
+    "soccer_scotland_premiership": ("Football", "Scottish Premiership"),
+    "soccer_brazil_campeonato": ("Football", "Campeonato Brasileiro Série A"),
+    "soccer_argentina_primera_division": ("Football", "Primera División"),
     "soccer_switzerland_superleague": ("Football", "Swiss Super League"),
     "soccer_austria_bundesliga": ("Football", "Austrian Bundesliga"),
     "soccer_greece_super_league": ("Football", "Super League"),
@@ -94,26 +98,42 @@ ODDS_COMPETITION_PRIORITY = (
     "soccer_germany_bundesliga",
     "soccer_italy_serie_a",
     "soccer_france_ligue_one",
-    "soccer_portugal_primeira_liga",
-    "soccer_netherlands_eredivisie",
-    "soccer_belgium_first_div",
-    "soccer_turkey_super_league",
     "soccer_uefa_champs_league",
     "soccer_uefa_europa_league",
     "soccer_uefa_europa_conference_league",
+    "soccer_efl_champ",
+    "soccer_england_league1",
+    "soccer_brazil_campeonato",
+    "soccer_argentina_primera_division",
+    "soccer_turkey_super_league",
+    "soccer_scotland_premiership",
     "basketball_nba",
+    "soccer_portugal_primeira_liga",
+    "soccer_netherlands_eredivisie",
+    "soccer_belgium_first_div",
     "basketball_euroleague",
     "soccer_fifa_world_cup",
     "soccer_uefa_nations_league",
 )
 FALLBACK_SPORT_KEYS = (
+    "soccer_epl",
+    "soccer_spain_la_liga",
+    "soccer_germany_bundesliga",
+    "soccer_italy_serie_a",
+    "soccer_france_ligue_one",
+    "soccer_uefa_champs_league",
     "soccer_uefa_europa_league",
     "soccer_uefa_europa_conference_league",
+    "soccer_efl_champ",
+    "soccer_england_league1",
+    "soccer_brazil_campeonato",
+    "soccer_argentina_primera_division",
     "soccer_turkey_super_league",
-    "soccer_belgium_first_div",
+    "soccer_scotland_premiership",
     "basketball_nba",
 )
-MAX_ODDS_REQUESTS_PER_RUN = 12
+MAX_ODDS_REQUESTS_PER_RUN = 10
+FALLBACK_ODDS_REQUEST_RESERVE = 3
 MAX_STATISTICAL_PICKS_PER_DAY = 12
 TEAM_MATCH_HISTORY_LIMIT = 500
 FOOTBALL_DATA_MIN_REQUEST_INTERVAL = 6.1
@@ -1114,6 +1134,11 @@ def verify_statistical_picks(
     max_odds_requests: int | None = None,
     retry_rate_limit: bool = True,
 ) -> tuple[dict[date, list[Selection]], list[str], int]:
+    odds_limit = (
+        MAX_ODDS_REQUESTS_PER_RUN
+        if max_odds_requests is None
+        else max(0, min(max_odds_requests, MAX_ODDS_REQUESTS_PER_RUN))
+    )
     ranked: dict[date, list[StatisticalPick]] = {}
     for pick in picks:
         try:
@@ -1162,12 +1187,9 @@ def verify_statistical_picks(
     used_event_ids: set[str] = set()
     for match_date in target_dates:
         for pick in shortlist.get(match_date, []):
-            if (
-                max_odds_requests is not None
-                and odds_requests >= max_odds_requests
-            ):
+            if odds_requests >= odds_limit:
                 print(
-                    f"Information : plafond de {max_odds_requests} requêtes "
+                    f"Information : plafond de {odds_limit} requêtes "
                     "payantes atteint ; les vérifications restantes sont ignorées."
                 )
                 break
@@ -1262,20 +1284,17 @@ def fetch_fallback_selections(
     target_dates: list[date],
     now: datetime,
     max_odds_requests: int = MAX_ODDS_REQUESTS_PER_RUN,
+    initial_selections: dict[date, list[Selection]] | None = None,
 ) -> tuple[dict[date, list[Selection]], list[str], int]:
-    """Fetch free event lists and verify a bounded number with paid odds."""
+    """Fetch free event lists and fill panels with bounded league odds requests."""
     odds_limit = max(0, min(max_odds_requests, MAX_ODDS_REQUESTS_PER_RUN))
-    sports = {
-        key: sport
-        for key, sport in active_sports(api_key).items()
-        if key in FALLBACK_SPORT_KEYS
-    }
+    active = active_sports(api_key)
+    sports = {key: active[key] for key in FALLBACK_SPORT_KEYS if key in active}
     if not sports:
         print("Information : aucune compétition complémentaire n’est active.")
         return {}, [], 0
 
-    events_by_date: dict[date, list[dict[str, Any]]] = {}
-    seen_event_ids: set[str] = set()
+    events_by_date: dict[date, dict[str, list[dict[str, Any]]]] = {}
     for match_date in target_dates:
         start, end = date_window(match_date, now)
         if end < start:
@@ -1295,91 +1314,85 @@ def fetch_fallback_selections(
                 if not isinstance(event, dict):
                     continue
                 event_id = str(event.get("id", ""))
-                if not event_id or event_id in seen_event_ids:
+                if not event_id or not is_in_window(
+                    event.get("commence_time"), start, end
+                ):
                     continue
-                if not is_in_window(event.get("commence_time"), start, end):
-                    continue
-                seen_event_ids.add(event_id)
-                events_by_date.setdefault(match_date, []).append(
-                    {**event, "sport_key": sport_key}
+                events = events_by_date.setdefault(match_date, {}).setdefault(
+                    sport_key, []
                 )
+                if all(str(existing.get("id", "")) != event_id for existing in events):
+                    events.append({**event, "sport_key": sport_key})
 
-    selected_events: list[tuple[date, dict[str, Any]]] = []
-    for match_date in target_dates:
-        day_events = sorted(
-            events_by_date.get(match_date, []),
-            key=lambda event: (
-                FALLBACK_SPORT_KEYS.index(event["sport_key"]),
-                str(event.get("commence_time", "")),
-            ),
-        )
-        if day_events and len(selected_events) < odds_limit:
-            selected_events.append((match_date, day_events.pop(0)))
-    remaining_events = sorted(
-        (
-            (match_date, event)
-            for match_date, day_events in events_by_date.items()
-            for event in day_events
-            if all(event["id"] != selected["id"] for _, selected in selected_events)
-        ),
-        key=lambda item: (
-            target_dates.index(item[0]),
-            FALLBACK_SPORT_KEYS.index(item[1]["sport_key"]),
-            str(item[1].get("commence_time", "")),
-        ),
-    )
-    selected_events.extend(
-        remaining_events[
-            : max(0, odds_limit - len(selected_events))
-        ]
-    )
-
+    combined_selections = {
+        match_date: list((initial_selections or {}).get(match_date, []))
+        for match_date in target_dates
+    }
     selections_by_date: dict[date, list[Selection]] = {}
+
+    def panel_selection_count(match_date: date) -> int:
+        return sum(
+            len(panel.selections)
+            for panel in build_daily_panels(combined_selections[match_date], {})
+        )
+
     remaining_credits: list[str] = []
     odds_requests = 0
-    for match_date, event in selected_events:
-        sport_key = str(event["sport_key"])
-        event_id = str(event["id"])
+    for sport_key in sports:
+        pending_dates = [
+            match_date
+            for match_date in target_dates
+            if panel_selection_count(match_date) < 12
+            and events_by_date.get(match_date, {}).get(sport_key)
+        ]
+        if not pending_dates:
+            continue
+        if odds_requests >= odds_limit:
+            break
+        windows = [date_window(match_date, now) for match_date in pending_dates]
+        start = min(window[0] for window in windows)
+        end = max(window[1] for window in windows)
         payload, headers = api_get(
-            f"/sports/{sport_key}/events/{event_id}/odds",
-            {"regions": "eu", "markets": "h2h", "oddsFormat": "decimal"},
+            f"/sports/{sport_key}/odds",
+            {
+                "dateFormat": "iso",
+                "commenceTimeFrom": iso_utc(start),
+                "commenceTimeTo": iso_utc(end),
+                "regions": "eu",
+                "markets": ",".join(MARKETS),
+                "oddsFormat": "decimal",
+            },
             api_key,
-            retry_rate_limit=False,
         )
         odds_requests += 1
         if headers.get("x-requests-remaining") is not None:
             remaining_credits.append(headers["x-requests-remaining"])
-        if isinstance(payload, list):
-            odds_event = next(
-                (item for item in payload if isinstance(item, dict)), None
-            )
-        elif isinstance(payload, dict):
-            odds_event = payload
-        else:
-            odds_event = None
-        if odds_event is None:
+        if not isinstance(payload, list):
             raise RuntimeError(
-                f"Réponse inattendue de l’API pour l’événement {event_id}."
+                f"Réponse inattendue de l’API pour {sport_key}/odds."
             )
-        odds_event = {**event, **odds_event, "sport_key": sport_key}
-        candidates = quote_candidates(odds_event, sport_key, sports)
-        if not candidates:
-            print(
-                f"Information : aucune cote admissible entre {MIN_ODDS:.2f} et "
-                f"{MAX_ODDS:.2f} pour {event.get('home_team', '?')} - "
-                f"{event.get('away_team', '?')}."
-            )
-            continue
-        selection = max(
-            candidates,
-            key=lambda item: (
-                item.probability,
-                item.strong_consensus,
-                item.bookmaker_count,
-                -item.odds,
-            ),
-        )
-        selections_by_date.setdefault(match_date, []).append(selection)
+        for match_date in pending_dates:
+            start, end = date_window(match_date, now)
+            event_ids = {
+                str(event["id"])
+                for event in events_by_date[match_date][sport_key]
+            }
+            sport_events = [
+                {**event, "sport_key": sport_key}
+                for event in payload
+                if isinstance(event, dict)
+                and str(event.get("id", "")) in event_ids
+                and is_in_window(event.get("commence_time"), start, end)
+            ]
+            for selection in selections_from_events(sport_events, sports):
+                current_count = panel_selection_count(match_date)
+                combined_selections[match_date].append(selection)
+                if panel_selection_count(match_date) == current_count:
+                    combined_selections[match_date].pop()
+                    continue
+                selections_by_date.setdefault(match_date, []).append(selection)
+                if panel_selection_count(match_date) == 12:
+                    break
     return selections_by_date, remaining_credits, odds_requests
 
 
@@ -2192,23 +2205,37 @@ def main() -> int:
             today in missing_dates and analyzed_by_date.get(today, 0) == 0
         )
         odds_budget = MAX_ODDS_REQUESTS_PER_RUN
+        verification_budget = max(
+            0,
+            odds_budget
+            - (
+                min(FALLBACK_ODDS_REQUEST_RESERVE, odds_budget)
+                if statistical_picks
+                else 0
+            ),
+        )
         selections_by_date, remaining, odds_requests = verify_statistical_picks(
             api_key,
             statistical_picks,
             missing_dates,
             now,
             SPORTS,
-            max_odds_requests=odds_budget,
+            max_odds_requests=verification_budget,
             retry_rate_limit=not fallback_may_be_needed,
         )
-        fallback_dates = (
-            [today]
-            if today in missing_dates and not selections_by_date.get(today)
-            else []
-        )
+        fallback_dates = [
+            match_date
+            for match_date in missing_dates
+            if sum(
+                len(panel.selections)
+                for panel in build_daily_panels(
+                    selections_by_date.get(match_date, []), {}
+                )
+            ) < 12
+        ]
         if fallback_dates:
             print(
-                "Mode de secours : recherche de matchs dans les compétitions "
+                "Mode de secours : complétion des panneaux depuis les compétitions "
                 f"complémentaires (événements gratuits ; jusqu’à "
                 f"{MAX_ODDS_REQUESTS_PER_RUN - odds_requests} vérifications de "
                 "cotes payantes restantes)."
@@ -2219,6 +2246,7 @@ def main() -> int:
                     fallback_dates,
                     now,
                     max_odds_requests=max(0, odds_budget - odds_requests),
+                    initial_selections=selections_by_date,
                 )
             )
             remaining.extend(fallback_remaining)

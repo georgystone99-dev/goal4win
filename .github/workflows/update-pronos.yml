@@ -29,7 +29,6 @@ jobs:
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
       - name: Générer les pronostics
-        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 6 * * *'
         run: python generate_pronos.py
         env:
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
