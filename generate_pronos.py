@@ -26,11 +26,12 @@ from zoneinfo import ZoneInfo
 API_BASE = "https://api.the-odds-api.com/v4"
 FOOTBALL_DATA_API_BASE = "https://api.football-data.org/v4"
 TIMEZONE = ZoneInfo("Africa/Douala")
-MARKETS = ("h2h", "totals")
+MARKETS = ("h2h", "double_chance", "totals", "alternate_totals")
+NON_SOCCER_MARKETS = ("h2h", "totals")
 API_REQUEST_DELAY = 1.2
 API_RATE_LIMIT_RETRY_DELAY = 3
-MIN_ODDS = 1.20
-MAX_ODDS = 1.60
+MIN_ODDS = 1.18
+MAX_ODDS = 1.75
 MIN_BOOKMAKERS = 3
 MIN_BASKETBALL_PROBABILITY = 0.75
 MAX_CONSENSUS_SPREAD = 0.06
@@ -132,9 +133,10 @@ FALLBACK_SPORT_KEYS = (
     "soccer_scotland_premiership",
     "basketball_nba",
 )
-MAX_ODDS_REQUESTS_PER_RUN = 10
+MAX_ODDS_REQUESTS_PER_RUN = 12
 FALLBACK_ODDS_REQUEST_RESERVE = 3
 MAX_STATISTICAL_PICKS_PER_DAY = 12
+MAX_PICKS_PER_MARKET_TYPE = 4
 TEAM_MATCH_HISTORY_LIMIT = 500
 FOOTBALL_DATA_MIN_REQUEST_INTERVAL = 6.1
 FOOTBALL_DATA_COMPETITIONS = {
@@ -347,13 +349,13 @@ def _poisson_probabilities(expected_goals: float, limit: int = 12) -> list[float
     return probabilities
 
 
-def analyze_match(
+def analyze_match_options(
     event: dict[str, Any],
     sport_key: str,
     home_stats: TeamStats,
     away_stats: TeamStats,
     league_size: int,
-) -> StatisticalPick:
+) -> list[StatisticalPick]:
     home_advantage = max(
         -1.0,
         min(
@@ -423,16 +425,32 @@ def analyze_match(
             outcomes["home"] + outcomes["away"],
         ),
     ]
-    pick, market, outcome, point, confidence = max(choices, key=lambda item: item[4])
-    return StatisticalPick(
-        event=event,
-        sport_key=sport_key,
-        pick=pick,
-        market=market,
-        outcome=outcome,
-        point=point,
-        confidence=confidence,
-    )
+    return [
+        StatisticalPick(
+            event=event,
+            sport_key=sport_key,
+            pick=pick,
+            market=market,
+            outcome=outcome,
+            point=point,
+            confidence=confidence,
+        )
+        for pick, market, outcome, point, confidence in sorted(
+            choices, key=lambda item: item[4], reverse=True
+        )
+    ]
+
+
+def analyze_match(
+    event: dict[str, Any],
+    sport_key: str,
+    home_stats: TeamStats,
+    away_stats: TeamStats,
+    league_size: int,
+) -> StatisticalPick:
+    return analyze_match_options(
+        event, sport_key, home_stats, away_stats, league_size
+    )[0]
 
 
 def fetch_statistical_picks(
@@ -524,13 +542,9 @@ def fetch_statistical_picks(
                 or away_id not in stats
             ):
                 continue
-            picks.append(
-                analyze_match(
-                    fixture,
-                    competition_key,
-                    stats[home_id],
-                    stats[away_id],
-                    league_size,
+            picks.extend(
+                analyze_match_options(
+                    fixture, competition_key, stats[home_id], stats[away_id], league_size
                 )
             )
     return sorted(
@@ -617,6 +631,10 @@ def date_window(match_date: date, now: datetime) -> tuple[datetime, datetime]:
     return start, end
 
 
+def requested_markets(sport_key: str) -> tuple[str, ...]:
+    return MARKETS if sport_key.startswith("soccer_") else NON_SOCCER_MARKETS
+
+
 def sheet_date_counts(rows: list[list[str]]) -> dict[str, dict[str, list[list[str]]]]:
     if not rows:
         return {}
@@ -652,6 +670,27 @@ def date_is_complete(panel_rows: dict[str, list[list[str]]]) -> bool:
         and len(matches) == 12
         and len({normalized(match) for match in matches}) == 12
     )
+
+
+def date_is_replaceable(
+    panel_rows: dict[str, list[list[str]]], now: datetime
+) -> bool:
+    rows = [row for panel in panel_rows.values() for row in panel]
+    if not rows:
+        return False
+    current_time = now.astimezone(TIMEZONE)
+    for row in rows:
+        status = normalized(row[2] if len(row) > 2 else "")
+        result = row[10].strip() if len(row) > 10 else ""
+        start_time = _row_start_time(row)
+        if (
+            status not in {"", normalized("a venir")}
+            or result
+            or start_time is None
+            or start_time <= current_time
+        ):
+            return False
+    return True
 
 
 def fetch_daily_panels(
@@ -710,7 +749,7 @@ def fetch_daily_panels(
             odds_params = {
                 **params,
                 "regions": "eu",
-                "markets": ",".join(MARKETS),
+                "markets": ",".join(requested_markets(sport_key)),
                 "oddsFormat": "decimal",
             }
             odds_payload, headers = api_get(
@@ -836,11 +875,15 @@ def market_groups(event: dict[str, Any]) -> dict[tuple[str, float | None], dict[
                 continue
             for outcome in market.get("outcomes", []):
                 name = str(outcome.get("name", ""))
-                key = outcome_key(name, home, away)
+                key = (
+                    _odds_outcome_key(name)
+                    if market_key == "double_chance"
+                    else outcome_key(name, home, away)
+                )
                 if key is None:
                     continue
                 point = None
-                if market_key == "totals":
+                if market_key in {"totals", "alternate_totals"}:
                     try:
                         point = float(outcome["point"])
                     except (KeyError, TypeError, ValueError):
@@ -873,7 +916,12 @@ def quote_candidates(
     candidates: list[Selection] = []
 
     for (market_key, point), bookmaker_prices in market_groups(event).items():
-        expected = expected_h2h if market_key == "h2h" else {"over", "under"}
+        if market_key == "h2h":
+            expected = expected_h2h
+        elif market_key == "double_chance":
+            expected = {"home_or_draw", "draw_or_away", "home_or_away"}
+        else:
+            expected = {"over", "under"}
         valid_books = [
             prices
             for prices in bookmaker_prices.values()
@@ -891,12 +939,23 @@ def quote_candidates(
         for key in expected:
             if (
                 sport == "Football"
-                and market_key == "totals"
+                and market_key in {"totals", "alternate_totals"}
                 and not (
-                    (key == "over" and point == 1.5)
-                    or (key == "under" and point == 3.5)
+                    (market_key == "totals" and key == "over" and point == 2.5)
+                    or (
+                        market_key == "alternate_totals"
+                        and key == "over"
+                        and point == 1.5
+                    )
+                    or (
+                        market_key == "alternate_totals"
+                        and key == "under"
+                        and point == 3.5
+                    )
                 )
             ):
+                continue
+            if market_key == "h2h" and key == "draw":
                 continue
             quotes = [prices[key] for prices in valid_books]
             average_odds = statistics.mean(quotes)
@@ -905,6 +964,12 @@ def quote_candidates(
             probabilities = [fair[key] for fair in fair_by_book]
             if market_key == "h2h":
                 pick = {"home": "Vainqueur 1", "away": "Vainqueur 2", "draw": "Match nul"}[key]
+            elif market_key == "double_chance":
+                pick = {
+                    "home_or_draw": "Double Chance 1X",
+                    "draw_or_away": "Double Chance X2",
+                    "home_or_away": "Double Chance 12",
+                }[key]
             else:
                 sign = "+" if key == "over" else "-"
                 pick = f"Total {sign}{format_line(float(point))}"
@@ -934,9 +999,10 @@ def format_line(value: float) -> str:
 def selections_from_events(
     events: list[dict[str, Any]],
     sports: dict[str, tuple[str, str]] | None = None,
+    initial_market_counts: dict[tuple[str, str], int] | None = None,
 ) -> list[Selection]:
     available_sports = sports or SPORTS
-    best_by_event: dict[str, Selection] = {}
+    candidates_by_event: dict[str, list[Selection]] = {}
     for event in events:
         sport_key = str(event.get("sport_key", ""))
         if sport_key not in available_sports:
@@ -944,29 +1010,42 @@ def selections_from_events(
         eligible = quote_candidates(event, sport_key, available_sports)
         if not eligible:
             continue
-        best = max(
-            eligible,
-            key=lambda selection: (
-                selection.probability,
-                selection.strong_consensus,
-                selection.bookmaker_count,
-                -selection.odds,
-            ),
-        )
-        if not best.event_id:
+        event_id = str(event.get("id", ""))
+        if not event_id:
             raise ValueError("The Odds API a retourné un match sans identifiant.")
-        previous = best_by_event.get(best.event_id)
-        if previous is None or best.probability > previous.probability:
-            best_by_event[best.event_id] = best
-    best_by_fixture: dict[tuple[str, str], Selection] = {}
-    for selection in best_by_event.values():
-        local_date = selection.commence_time.astimezone(TIMEZONE).date().isoformat()
-        key = (local_date, fixture_key(selection.home, selection.away))
-        previous = best_by_fixture.get(key)
-        if previous is None or selection.probability > previous.probability:
-            best_by_fixture[key] = selection
+        candidates_by_event[event_id] = eligible
+
+    ranked_events = sorted(
+        candidates_by_event.values(),
+        key=lambda options: max(item.probability for item in options),
+        reverse=True,
+    )
+    selections: list[Selection] = []
+    market_counts = dict(initial_market_counts or {})
+    used_fixtures: set[tuple[str, str]] = set()
+    for options in ranked_events:
+        options.sort(
+            key=lambda selection: (
+                -selection.probability,
+                not selection.strong_consensus,
+                -selection.bookmaker_count,
+                selection.odds,
+            )
+        )
+        for selection in options:
+            local_date = selection.commence_time.astimezone(TIMEZONE).date().isoformat()
+            fixture = (local_date, fixture_key(selection.home, selection.away))
+            type_key = (local_date, market_type(selection.pick))
+            if fixture in used_fixtures:
+                break
+            if market_counts.get(type_key, 0) >= MAX_PICKS_PER_MARKET_TYPE:
+                continue
+            selections.append(selection)
+            used_fixtures.add(fixture)
+            market_counts[type_key] = market_counts.get(type_key, 0) + 1
+            break
     return sorted(
-        best_by_fixture.values(),
+        selections,
         key=lambda selection: (-selection.probability, selection.commence_time),
     )
 
@@ -1029,6 +1108,8 @@ def _odds_outcome_key(name: str) -> str:
         "12": "home_or_away",
         "home away": "home_or_away",
         "home or away": "home_or_away",
+        "home team": "home",
+        "away team": "away",
         "over": "over",
         "under": "under",
     }
@@ -1044,6 +1125,22 @@ def selected_market_quote(
 
     if pick.market == "double_chance":
         for bookmaker in odds_event.get("bookmakers", []):
+            direct_found = False
+            for market in bookmaker.get("markets", []):
+                if market.get("key") != "double_chance":
+                    continue
+                for outcome in market.get("outcomes", []):
+                    if _odds_outcome_key(str(outcome.get("name", ""))) != pick.outcome:
+                        continue
+                    try:
+                        direct_price = float(outcome["price"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if MIN_ODDS <= direct_price <= MAX_ODDS:
+                        prices.append(direct_price)
+                    direct_found = True
+            if direct_found:
+                continue
             h2h_outcomes: dict[str, float] = {}
             for market in bookmaker.get("markets", []):
                 if market.get("key") != "h2h":
@@ -1125,6 +1222,21 @@ def selected_market_quote(
     return statistics.mean(prices), len(prices)
 
 
+def market_type(pick: str) -> str:
+    label = normalized(pick)
+    if label.startswith("double chance"):
+        return "double chance"
+    if label.startswith("vainqueur"):
+        return "1n2"
+    if label.startswith("total +1,5"):
+        return "total +1,5"
+    if label.startswith("total +2,5"):
+        return "total +2,5"
+    if label.startswith("total -3,5"):
+        return "total -3,5"
+    return label
+
+
 def verify_statistical_picks(
     api_key: str,
     picks: list[StatisticalPick],
@@ -1133,13 +1245,15 @@ def verify_statistical_picks(
     sports: dict[str, tuple[str, str]],
     max_odds_requests: int | None = None,
     retry_rate_limit: bool = True,
+    max_picks_by_date: dict[date, int] | None = None,
+    initial_market_counts_by_date: dict[date, dict[str, int]] | None = None,
 ) -> tuple[dict[date, list[Selection]], list[str], int]:
     odds_limit = (
         MAX_ODDS_REQUESTS_PER_RUN
         if max_odds_requests is None
         else max(0, min(max_odds_requests, MAX_ODDS_REQUESTS_PER_RUN))
     )
-    ranked: dict[date, list[StatisticalPick]] = {}
+    ranked: dict[date, dict[str, list[StatisticalPick]]] = {}
     for pick in picks:
         try:
             local_date = parse_datetime(str(pick.event["utcDate"])).astimezone(
@@ -1148,16 +1262,34 @@ def verify_statistical_picks(
         except (KeyError, ValueError):
             continue
         if local_date in target_dates:
-            ranked.setdefault(local_date, []).append(pick)
+            home = str(pick.event.get("homeTeam", {}).get("name", ""))
+            away = str(pick.event.get("awayTeam", {}).get("name", ""))
+            ranked.setdefault(local_date, {}).setdefault(
+                fixture_key(home, away), []
+            ).append(pick)
     shortlist = {
         match_date: sorted(
-            day_picks,
-            key=lambda item: (-item.confidence, str(item.event.get("utcDate", ""))),
-        )[:MAX_STATISTICAL_PICKS_PER_DAY]
+            day_picks.items(),
+            key=lambda item: (
+                -max(pick.confidence for pick in item[1]),
+                str(item[1][0].event.get("utcDate", "")),
+            ),
+        )[: max(
+            0,
+            min(
+                MAX_STATISTICAL_PICKS_PER_DAY,
+                (max_picks_by_date or {}).get(
+                    match_date, MAX_STATISTICAL_PICKS_PER_DAY
+                ),
+            ),
+        )]
         for match_date, day_picks in ranked.items()
     }
     selected_picks = [
-        pick for match_date in target_dates for pick in shortlist.get(match_date, [])
+        pick
+        for match_date in target_dates
+        for _, options in shortlist.get(match_date, [])
+        for pick in options
     ]
     events_by_sport: dict[str, list[dict[str, Any]]] = {}
     remaining: list[str] = []
@@ -1185,17 +1317,22 @@ def verify_statistical_picks(
     selections_by_date: dict[date, list[Selection]] = {}
     odds_requests = 0
     used_event_ids: set[str] = set()
+    market_counts = {
+        match_date: dict(counts)
+        for match_date, counts in (initial_market_counts_by_date or {}).items()
+    }
     for match_date in target_dates:
-        for pick in shortlist.get(match_date, []):
+        for _, options in shortlist.get(match_date, []):
             if odds_requests >= odds_limit:
                 print(
                     f"Information : plafond de {odds_limit} requêtes "
                     "payantes atteint ; les vérifications restantes sont ignorées."
                 )
                 break
+            reference = max(options, key=lambda item: item.confidence)
             matches = [
-                (event_match_score(pick, event), event)
-                for event in events_by_sport.get(pick.sport_key, [])
+                (event_match_score(reference, event), event)
+                for event in events_by_sport.get(reference.sport_key, [])
             ]
             matches = [
                 (score, event)
@@ -1205,8 +1342,8 @@ def verify_statistical_picks(
             if not matches:
                 print(
                     f"Information : aucune correspondance The Odds API pour "
-                    f"{pick.event.get('homeTeam', {}).get('name', '?')} - "
-                    f"{pick.event.get('awayTeam', {}).get('name', '?')}."
+                    f"{reference.event.get('homeTeam', {}).get('name', '?')} - "
+                    f"{reference.event.get('awayTeam', {}).get('name', '?')}."
                 )
                 continue
             _, odds_event = max(matches, key=lambda item: item[0])
@@ -1215,10 +1352,10 @@ def verify_statistical_picks(
                 continue
             used_event_ids.add(event_id)
             odds_payload, headers = api_get(
-                f"/sports/{pick.sport_key}/events/{event_id}/odds",
+                f"/sports/{reference.sport_key}/events/{event_id}/odds",
                 {
                     "regions": "eu",
-                    "markets": pick.market,
+                    "markets": ",".join(requested_markets(reference.sport_key)),
                     "oddsFormat": "decimal",
                 },
                 api_key,
@@ -1241,10 +1378,23 @@ def verify_statistical_picks(
                 raise RuntimeError(
                     f"Réponse inattendue de l’API pour l’événement {event_id}."
                 )
-            quote = selected_market_quote(odds_event, pick)
-            if quote is None:
+            selected_option: StatisticalPick | None = None
+            quote: tuple[float, int] | None = None
+            counts = market_counts.setdefault(match_date, {})
+            for option in sorted(
+                options, key=lambda item: item.confidence, reverse=True
+            ):
+                option_type = market_type(option.pick)
+                if counts.get(option_type, 0) >= MAX_PICKS_PER_MARKET_TYPE:
+                    continue
+                option_quote = selected_market_quote(odds_event, option)
+                if option_quote is not None:
+                    selected_option = option
+                    quote = option_quote
+                    break
+            if selected_option is None or quote is None:
                 print(
-                    f"Information : {pick.pick} non coté entre "
+                    f"Information : aucun marché admissible entre "
                     f"{MIN_ODDS:.2f} et {MAX_ODDS:.2f} pour "
                     f"{odds_event.get('home_team', '?')} - "
                     f"{odds_event.get('away_team', '?')}."
@@ -1252,7 +1402,7 @@ def verify_statistical_picks(
                 continue
             odds, bookmaker_count = quote
             commence_time = parse_datetime(str(odds_event["commence_time"]))
-            sport, competition = sports[pick.sport_key]
+            sport, competition = sports[selected_option.sport_key]
             selections_by_date.setdefault(match_date, []).append(
                 Selection(
                     event_id=event_id,
@@ -1261,20 +1411,17 @@ def verify_statistical_picks(
                     sport=sport,
                     competition=competition,
                     commence_time=commence_time,
-                    pick=pick.pick,
+                    pick=selected_option.pick,
                     odds=odds,
-                    probability=pick.confidence,
+                    probability=selected_option.confidence,
                     bookmaker_count=bookmaker_count,
                     consensus_spread=0.0,
-                    market=pick.market,
+                    market=selected_option.market,
                 )
             )
-            if all(
-                len(panel.selections) == 4
-                for panel in build_daily_panels(
-                    selections_by_date[match_date], {}
-                )
-            ):
+            option_type = market_type(selected_option.pick)
+            counts[option_type] = counts.get(option_type, 0) + 1
+            if len(selections_by_date[match_date]) >= 12:
                 break
     return selections_by_date, remaining, odds_requests
 
@@ -1285,6 +1432,9 @@ def fetch_fallback_selections(
     now: datetime,
     max_odds_requests: int = MAX_ODDS_REQUESTS_PER_RUN,
     initial_selections: dict[date, list[Selection]] | None = None,
+    existing_panels_by_date: dict[
+        date, dict[str, list[list[str]]]
+    ] | None = None,
 ) -> tuple[dict[date, list[Selection]], list[str], int]:
     """Fetch free event lists and fill panels with bounded league odds requests."""
     odds_limit = max(0, min(max_odds_requests, MAX_ODDS_REQUESTS_PER_RUN))
@@ -1331,9 +1481,13 @@ def fetch_fallback_selections(
     selections_by_date: dict[date, list[Selection]] = {}
 
     def panel_selection_count(match_date: date) -> int:
-        return sum(
+        existing_panels = (existing_panels_by_date or {}).get(match_date, {})
+        existing_count = sum(len(rows) for rows in existing_panels.values())
+        return existing_count + sum(
             len(panel.selections)
-            for panel in build_daily_panels(combined_selections[match_date], {})
+            for panel in build_daily_panels(
+                combined_selections[match_date], existing_panels
+            )
         )
 
     remaining_credits: list[str] = []
@@ -1359,7 +1513,7 @@ def fetch_fallback_selections(
                 "commenceTimeFrom": iso_utc(start),
                 "commenceTimeTo": iso_utc(end),
                 "regions": "eu",
-                "markets": ",".join(MARKETS),
+                "markets": ",".join(requested_markets(sport_key)),
                 "oddsFormat": "decimal",
             },
             api_key,
@@ -1384,7 +1538,31 @@ def fetch_fallback_selections(
                 and str(event.get("id", "")) in event_ids
                 and is_in_window(event.get("commence_time"), start, end)
             ]
-            for selection in selections_from_events(sport_events, sports):
+            existing_market_counts: dict[tuple[str, str], int] = {}
+            for rows in (existing_panels_by_date or {}).get(
+                match_date, {}
+            ).values():
+                for row in rows:
+                    if len(row) <= 6:
+                        continue
+                    type_key = (
+                        match_date.isoformat(),
+                        market_type(row[6]),
+                    )
+                    existing_market_counts[type_key] = (
+                        existing_market_counts.get(type_key, 0) + 1
+                    )
+            for existing_selection in combined_selections[match_date]:
+                local_date = existing_selection.commence_time.astimezone(
+                    TIMEZONE
+                ).date().isoformat()
+                type_key = (local_date, market_type(existing_selection.pick))
+                existing_market_counts[type_key] = (
+                    existing_market_counts.get(type_key, 0) + 1
+                )
+            for selection in selections_from_events(
+                sport_events, sports, existing_market_counts
+            ):
                 current_count = panel_selection_count(match_date)
                 combined_selections[match_date].append(selection)
                 if panel_selection_count(match_date) == current_count:
@@ -1428,7 +1606,7 @@ def build_panels(selections: list[Selection]) -> list[Panel]:
         for item in selections
         if item.sport == "Basketball"
         and item.probability > MIN_BASKETBALL_PROBABILITY
-        and item.odds <= MAX_ODDS
+        and item.odds <= 1.32
         and item.strong_consensus
     ]
     used_events: set[str] = set()
@@ -1524,6 +1702,7 @@ def build_daily_panels(
     football_counts = {number: 0 for number in (1, 2, 3)}
     basketball_counts = {number: 0 for number in (1, 2, 3)}
     occupied_counts = {number: 0 for number in (1, 2, 3)}
+    market_counts: dict[str, int] = {}
     existing_matches: set[str] = set()
 
     for panel in panels:
@@ -1543,6 +1722,11 @@ def build_daily_panels(
                     f"Discipline invalide dans le panneau {panel.number}."
                 )
             occupied_counts[panel.number] += 1
+            if len(row) > 6:
+                row_market_type = market_type(row[6])
+                market_counts[row_market_type] = (
+                    market_counts.get(row_market_type, 0) + 1
+                )
             if len(row) > 5:
                 existing_matches.add(fixture_key_from_match(row[5]))
 
@@ -1565,7 +1749,7 @@ def build_daily_panels(
         for item in candidates
         if item.sport == "Basketball"
         and item.probability > MIN_BASKETBALL_PROBABILITY
-        and item.odds <= MAX_ODDS
+        and item.odds <= 1.32
         and item.strong_consensus
     ]
 
@@ -1575,9 +1759,18 @@ def build_daily_panels(
             match = fixture_key(selection.home, selection.away)
             if selection.event_id in used_events or match in used_matches:
                 continue
+            selection_market_type = market_type(selection.pick)
+            if (
+                market_counts.get(selection_market_type, 0)
+                >= MAX_PICKS_PER_MARKET_TYPE
+            ):
+                continue
             panel.selections.append(selection)
             used_events.add(selection.event_id)
             used_matches.add(match)
+            market_counts[selection_market_type] = (
+                market_counts.get(selection_market_type, 0) + 1
+            )
             occupied_counts[panel_number] += 1
             if selection.sport == "Football":
                 football_counts[panel_number] += 1
@@ -1716,7 +1909,10 @@ def match_key(row: list[str], indexes: dict[str, int]) -> tuple[str, str]:
 
 
 def merge_sheet_rows(
-    existing_rows: list[list[str]], new_rows: list[list[str]], now: datetime
+    existing_rows: list[list[str]],
+    new_rows: list[list[str]],
+    now: datetime,
+    replace_dates: set[date] | None = None,
 ) -> list[list[str]]:
     """Keep recent history and append only unlocked, non-duplicate upcoming picks."""
     header = list(SHEET_HEADERS)
@@ -1737,13 +1933,24 @@ def merge_sheet_rows(
         ]
 
     old_data = [normalize_row(row) for row in existing_rows[1:] if any(row)]
+    new_grouped = sheet_date_counts(new_rows) if len(new_rows) > 1 else {}
+    dates_to_replace = {
+        match_date.isoformat()
+        for match_date in (replace_dates or set())
+        if date_is_complete(new_grouped.get(match_date.isoformat(), {}))
+    }
     cutoff = now.astimezone(TIMEZONE).date() - timedelta(days=10)
     kept_rows = [
         row
         for row in old_data
-        if not row[0]
-        or not _sheet_date(row[0])
-        or _sheet_date(row[0]) >= cutoff
+        if (
+            (
+                not row[0]
+                or not _sheet_date(row[0])
+                or _sheet_date(row[0]) >= cutoff
+            )
+            and row[0] not in dates_to_replace
+        )
     ]
     indexes = {name: index for index, name in enumerate(header)}
     existing_keys = {match_key(row, indexes) for row in kept_rows}
@@ -1880,11 +2087,14 @@ def write_google_sheet(
     now: datetime | None = None,
     worksheet: Any | None = None,
     required_dates: list[date] | None = None,
+    replace_dates: set[date] | None = None,
 ) -> None:
     worksheet = worksheet or open_google_worksheet()
     old_values = worksheet.get_all_values()
     current_time = now or datetime.now(timezone.utc)
-    merged_rows = merge_sheet_rows(old_values, rows, current_time)
+    merged_rows = merge_sheet_rows(
+        old_values, rows, current_time, replace_dates=replace_dates
+    )
     if required_dates:
         grouped = sheet_date_counts(merged_rows)
         incomplete = [
@@ -2172,15 +2382,26 @@ def main() -> int:
     missing_dates = [
         match_date
         for match_date in target_dates
-        if match_date.isoformat() not in existing_by_date
+        if not date_is_complete(
+            existing_by_date.get(match_date.isoformat(), {})
+        )
     ]
+    replace_dates = {
+        match_date
+        for match_date in missing_dates
+        if date_is_replaceable(
+            existing_by_date.get(match_date.isoformat(), {}), now
+        )
+    }
     for match_date in target_dates:
         existing_for_date = existing_by_date.get(match_date.isoformat(), {})
         if existing_for_date and not date_is_complete(existing_for_date):
-            print(
-                f"Information : le {match_date.isoformat()} est déjà présent "
-                "dans Google Sheets ; aucun appel API ni modification."
+            action = (
+                "les lignes seront remplacées si 12 nouvelles sélections valides sont trouvées"
+                if match_date in replace_dates
+                else "les matchs verrouillés seront conservés et les places libres complétées"
             )
+            print(f"Information : le {match_date.isoformat()} est incomplet ; {action}.")
     panels_by_date: dict[date, list[Panel]] = {}
     remaining: list[str] = []
     odds_requests = 0
@@ -2190,11 +2411,18 @@ def main() -> int:
         )
         analyzed_by_date: dict[date, int] = {}
         for match_date in missing_dates:
-            day_count = sum(
-                parse_datetime(str(pick.event["utcDate"])).astimezone(
-                    TIMEZONE
-                ).date() == match_date
-                for pick in statistical_picks
+            day_count = len(
+                {
+                    fixture_key(
+                        str(pick.event.get("homeTeam", {}).get("name", "")),
+                        str(pick.event.get("awayTeam", {}).get("name", "")),
+                    )
+                    for pick in statistical_picks
+                    if parse_datetime(str(pick.event["utcDate"])).astimezone(
+                        TIMEZONE
+                    ).date()
+                    == match_date
+                }
             )
             analyzed_by_date[match_date] = day_count
             print(
@@ -2214,6 +2442,35 @@ def main() -> int:
                 else 0
             ),
         )
+        picks_needed = {
+            match_date: (
+                MAX_STATISTICAL_PICKS_PER_DAY
+                if match_date in replace_dates
+                else max(
+                    0,
+                    MAX_STATISTICAL_PICKS_PER_DAY
+                    - sum(
+                        len(rows)
+                        for rows in existing_by_date.get(
+                            match_date.isoformat(), {}
+                        ).values()
+                    ),
+                )
+            )
+            for match_date in missing_dates
+        }
+        existing_market_counts: dict[date, dict[str, int]] = {}
+        for match_date in missing_dates:
+            if match_date in replace_dates:
+                continue
+            counts: dict[str, int] = {}
+            for rows in existing_by_date.get(match_date.isoformat(), {}).values():
+                for row in rows:
+                    if len(row) <= 6:
+                        continue
+                    type_key = market_type(row[6])
+                    counts[type_key] = counts.get(type_key, 0) + 1
+            existing_market_counts[match_date] = counts
         selections_by_date, remaining, odds_requests = verify_statistical_picks(
             api_key,
             statistical_picks,
@@ -2222,16 +2479,34 @@ def main() -> int:
             SPORTS,
             max_odds_requests=verification_budget,
             retry_rate_limit=not fallback_may_be_needed,
+            max_picks_by_date=picks_needed,
+            initial_market_counts_by_date=existing_market_counts,
         )
         fallback_dates = [
             match_date
             for match_date in missing_dates
-            if sum(
-                len(panel.selections)
-                for panel in build_daily_panels(
-                    selections_by_date.get(match_date, []), {}
+            if (
+                sum(
+                    len(panel.selections)
+                    for panel in build_daily_panels(
+                        selections_by_date.get(match_date, []),
+                        {}
+                        if match_date in replace_dates
+                        else existing_by_date.get(match_date.isoformat(), {}),
+                    )
                 )
-            ) < 12
+                + (
+                    0
+                    if match_date in replace_dates
+                    else sum(
+                        len(rows)
+                        for rows in existing_by_date.get(
+                            match_date.isoformat(), {}
+                        ).values()
+                    )
+                )
+            )
+            < 12
         ]
         if fallback_dates:
             print(
@@ -2247,6 +2522,14 @@ def main() -> int:
                     now,
                     max_odds_requests=max(0, odds_budget - odds_requests),
                     initial_selections=selections_by_date,
+                    existing_panels_by_date={
+                        match_date: (
+                            {}
+                            if match_date in replace_dates
+                            else existing_by_date.get(match_date.isoformat(), {})
+                        )
+                        for match_date in fallback_dates
+                    },
                 )
             )
             remaining.extend(fallback_remaining)
@@ -2256,7 +2539,9 @@ def main() -> int:
         for match_date, selections in selections_by_date.items():
             panels_by_date[match_date] = build_daily_panels(
                 selections,
-                existing_by_date.get(match_date.isoformat(), {}),
+                {}
+                if match_date in replace_dates
+                else existing_by_date.get(match_date.isoformat(), {}),
             )
 
     for match_date, panels in panels_by_date.items():
@@ -2274,7 +2559,7 @@ def main() -> int:
         rows = [list(SHEET_HEADERS)]
         for panels in panels_by_date.values():
             rows.extend(panels_to_sheet_rows(panels)[1:])
-        write_google_sheet(rows, now, worksheet)
+        write_google_sheet(rows, now, worksheet, replace_dates=replace_dates)
     elif missing_dates:
         print("\nAucun pronostic généré ; Google Sheets n’a pas été modifié.")
     else:

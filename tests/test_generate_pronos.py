@@ -22,8 +22,10 @@ from generate_pronos import (
     evaluate_pick,
     fetch_daily_panels,
     fetch_fallback_selections,
+    fixture_key,
     football_data_get,
     main,
+    market_type,
     merge_sheet_rows,
     panels_to_sheet_rows,
     quote_candidates,
@@ -119,12 +121,25 @@ def event_fixture():
                     {
                         "key": "totals",
                         "outcomes": [
-                            {"name": "Over", "point": 1.5, "price": 1.40},
-                            {"name": "Under", "point": 1.5, "price": 3.0},
                             {"name": "Over", "point": 2.5, "price": 1.40},
                             {"name": "Under", "point": 2.5, "price": 2.8},
+                        ],
+                    },
+                    {
+                        "key": "alternate_totals",
+                        "outcomes": [
+                            {"name": "Over", "point": 1.5, "price": 1.40},
+                            {"name": "Under", "point": 1.5, "price": 3.0},
                             {"name": "Over", "point": 3.5, "price": 2.7},
                             {"name": "Under", "point": 3.5, "price": 1.30},
+                        ],
+                    },
+                    {
+                        "key": "double_chance",
+                        "outcomes": [
+                            {"name": "Home/Draw", "price": 1.25},
+                            {"name": "Draw/Away", "price": 1.30},
+                            {"name": "Home/Away", "price": 1.35},
                         ],
                     },
                 ],
@@ -157,6 +172,29 @@ def selection(event_id, sport="Football", probability=0.7, odds=1.3):
     )
 
 
+def diverse_selections(prefix, count, sport="Football", probability=0.7, odds=1.3):
+    picks = [
+        ("Vainqueur 1", "h2h"),
+        ("Double Chance 1X", "double_chance"),
+        ("Total +1,5", "alternate_totals"),
+        ("Total +2,5", "totals"),
+        ("Total -3,5", "alternate_totals"),
+    ]
+    return [
+        replace(
+            selection(
+                f"{prefix}-{index}",
+                sport=sport,
+                probability=probability,
+                odds=odds,
+            ),
+            pick=picks[index % len(picks)][0],
+            market=picks[index % len(picks)][1],
+        )
+        for index in range(count)
+    ]
+
+
 class QuoteTests(unittest.TestCase):
     def test_de_vigs_consensus_and_builds_french_market_labels(self):
         candidates = quote_candidates(event_fixture(), "soccer_epl")
@@ -164,8 +202,11 @@ class QuoteTests(unittest.TestCase):
 
         self.assertIn("Vainqueur 1", by_pick)
         self.assertIn("Total +1,5", by_pick)
+        self.assertIn("Total +2,5", by_pick)
         self.assertIn("Total -3,5", by_pick)
-        self.assertNotIn("Total +2,5", by_pick)
+        self.assertIn("Double Chance 1X", by_pick)
+        self.assertIn("Double Chance X2", by_pick)
+        self.assertIn("Double Chance 12", by_pick)
         self.assertEqual(by_pick["Vainqueur 1"].bookmaker_count, 3)
         self.assertGreater(by_pick["Vainqueur 1"].probability, 0.6)
 
@@ -174,22 +215,25 @@ class QuoteTests(unittest.TestCase):
         for bookmaker in event["bookmakers"]:
             for outcome in bookmaker["markets"][0]["outcomes"]:
                 if outcome["name"] == "Home FC":
-                    outcome["price"] = 1.20
+                    outcome["price"] = 1.18
                 elif outcome["name"] == "Away FC":
-                    outcome["price"] = 1.60
+                    outcome["price"] = 1.75
             for outcome in bookmaker["markets"][1]["outcomes"]:
+                if outcome["name"] == "Over" and outcome["point"] == 2.5:
+                    outcome["price"] = 1.18
+            for outcome in bookmaker["markets"][2]["outcomes"]:
                 if outcome["name"] == "Over" and outcome["point"] == 1.5:
-                    outcome["price"] = 1.20
+                    outcome["price"] = 1.18
                 elif outcome["name"] == "Under" and outcome["point"] == 3.5:
-                    outcome["price"] = 1.60
+                    outcome["price"] = 1.75
 
         candidates = quote_candidates(event, "soccer_epl")
 
         by_pick = {candidate.pick: candidate for candidate in candidates}
-        self.assertEqual(by_pick["Vainqueur 1"].odds, 1.20)
-        self.assertEqual(by_pick["Vainqueur 2"].odds, 1.60)
-        self.assertEqual(by_pick["Total +1,5"].odds, 1.20)
-        self.assertEqual(by_pick["Total -3,5"].odds, 1.60)
+        self.assertEqual(by_pick["Vainqueur 1"].odds, 1.18)
+        self.assertEqual(by_pick["Vainqueur 2"].odds, 1.75)
+        self.assertEqual(by_pick["Total +1,5"].odds, 1.18)
+        self.assertEqual(by_pick["Total -3,5"].odds, 1.75)
 
     def test_selected_quote_checks_only_requested_outcome_and_line(self):
         pick = StatisticalPick(
@@ -212,7 +256,7 @@ class QuoteTests(unittest.TestCase):
                             "outcomes": [
                                 {"name": "Under", "point": 2.5, "price": 1.25},
                                 {"name": "Under", "point": 3.5, "price": 1.20},
-                                {"name": "Over", "point": 3.5, "price": 1.60},
+                                {"name": "Over", "point": 3.5, "price": 1.75},
                             ],
                         }
                     ]
@@ -254,9 +298,46 @@ class QuoteTests(unittest.TestCase):
         quote = selected_market_quote(event, pick)
 
         self.assertIsNotNone(quote)
-        self.assertGreaterEqual(quote[0], 1.20)
-        self.assertLessEqual(quote[0], 1.60)
+        self.assertGreaterEqual(quote[0], 1.18)
+        self.assertLessEqual(quote[0], 1.75)
         self.assertEqual(quote[1], 1)
+
+    def test_selected_quote_prefers_direct_double_chance_market(self):
+        pick = StatisticalPick(
+            event={},
+            sport_key="soccer_epl",
+            pick="Double Chance 1X",
+            market="double_chance",
+            outcome="home_or_draw",
+            point=None,
+            confidence=0.8,
+        )
+        event = {
+            "home_team": "Home FC",
+            "away_team": "Away FC",
+            "bookmakers": [
+                {
+                    "markets": [
+                        {
+                            "key": "double_chance",
+                            "outcomes": [
+                                {"name": "Home/Draw", "price": 1.18},
+                            ],
+                        },
+                        {
+                            "key": "h2h",
+                            "outcomes": [
+                                {"name": "Home FC", "price": 1.30},
+                                {"name": "Draw", "price": 4.0},
+                                {"name": "Away FC", "price": 5.0},
+                            ],
+                        },
+                    ]
+                }
+            ],
+        }
+
+        self.assertEqual(selected_market_quote(event, pick), (1.18, 1))
 
 
 class StatisticalAnalysisTests(unittest.TestCase):
@@ -410,33 +491,73 @@ class StatisticalAnalysisTests(unittest.TestCase):
 
         sleep.assert_called_once_with(5.1)
 
-    def test_verifies_up_to_ten_top_matches_with_one_market_each(self):
+    def test_verifies_twelve_top_matches_across_required_markets(self):
         day = date(2026, 11, 26)
-        picks = [
-            StatisticalPick(
-                event={
-                    "utcDate": f"2026-11-26T17:{index:02d}:00Z",
-                    "homeTeam": {"name": f"Home {index}"},
-                    "awayTeam": {"name": f"Away {index}"},
-                },
-                sport_key="soccer_epl",
-                pick="Vainqueur 1",
-                market="h2h",
-                outcome="home",
-                point=None,
-                confidence=0.9 - index * 0.01,
-            )
-            for index in reversed(range(14))
-        ]
-        events = [
-            {
-                "id": f"odds-{index}",
-                "home_team": f"Home {index}",
-                "away_team": f"Away {index}",
-                "commence_time": f"2026-11-26T17:{index:02d}:00Z",
+        picks = []
+        events = []
+        for index in reversed(range(14)):
+            event = {
+                "utcDate": f"2026-11-26T17:{index:02d}:00Z",
+                "homeTeam": {"name": f"Home {index}"},
+                "awayTeam": {"name": f"Away {index}"},
             }
-            for index in range(14)
-        ]
+            events.append(
+                {
+                    "id": f"odds-{index}",
+                    "home_team": f"Home {index}",
+                    "away_team": f"Away {index}",
+                    "commence_time": f"2026-11-26T17:{index:02d}:00Z",
+                }
+            )
+            picks.extend(
+                [
+                    StatisticalPick(
+                        event=event,
+                        sport_key="soccer_epl",
+                        pick="Double Chance 1X",
+                        market="double_chance",
+                        outcome="home_or_draw",
+                        point=None,
+                        confidence=0.90 - index * 0.01,
+                    ),
+                    StatisticalPick(
+                        event=event,
+                        sport_key="soccer_epl",
+                        pick="Total +1,5",
+                        market="alternate_totals",
+                        outcome="over",
+                        point=1.5,
+                        confidence=0.80 - index * 0.01,
+                    ),
+                    StatisticalPick(
+                        event=event,
+                        sport_key="soccer_epl",
+                        pick="Total +2,5",
+                        market="totals",
+                        outcome="over",
+                        point=2.5,
+                        confidence=0.70 - index * 0.01,
+                    ),
+                    StatisticalPick(
+                        event=event,
+                        sport_key="soccer_epl",
+                        pick="Total -3,5",
+                        market="alternate_totals",
+                        outcome="under",
+                        point=3.5,
+                        confidence=0.60 - index * 0.01,
+                    ),
+                    StatisticalPick(
+                        event=event,
+                        sport_key="soccer_epl",
+                        pick="Vainqueur 1",
+                        market="h2h",
+                        outcome="home",
+                        point=None,
+                        confidence=0.50 - index * 0.01,
+                    ),
+                ]
+            )
 
         def fake_api_get(path, params, api_key, retry_rate_limit=True):
             if path.endswith("/events"):
@@ -449,11 +570,34 @@ class StatisticalAnalysisTests(unittest.TestCase):
                     {
                         "markets": [
                             {
+                                "key": "double_chance",
+                                "outcomes": [
+                                    {"name": "Home/Draw", "price": 1.40},
+                                    {"name": "Draw/Away", "price": 1.40},
+                                    {"name": "Home/Away", "price": 1.40},
+                                ],
+                            },
+                            {
+                                "key": "alternate_totals",
+                                "outcomes": [
+                                    {"name": "Over", "point": 1.5, "price": 1.40},
+                                    {"name": "Under", "point": 3.5, "price": 1.40},
+                                ],
+                            },
+                            {
+                                "key": "totals",
+                                "outcomes": [
+                                    {"name": "Over", "point": 2.5, "price": 1.40},
+                                ],
+                            },
+                            {
                                 "key": "h2h",
                                 "outcomes": [
-                                    {"name": event["home_team"], "price": 1.30}
+                                    {"name": event["home_team"], "price": 1.40},
+                                    {"name": "Draw", "price": 4.0},
+                                    {"name": event["away_team"], "price": 4.0},
                                 ],
-                            }
+                            },
                         ]
                     }
                 ],
@@ -472,19 +616,89 @@ class StatisticalAnalysisTests(unittest.TestCase):
             call for call in api_get.call_args_list
             if "/odds" in call.args[0]
         ]
-        self.assertEqual(len(selections[day]), 10)
-        self.assertEqual(odds_requests, 10)
-        self.assertEqual(len(odds_calls), 10)
-        self.assertEqual(
-            [call.args[0].rsplit("/", 2)[-2] for call in odds_calls],
-            [f"odds-{index}" for index in range(10)],
-        )
-        panels = build_daily_panels(selections[day], {})
-        self.assertEqual(sum(len(panel.selections) for panel in panels), 10)
-        self.assertTrue(all(len(panel.selections) <= 4 for panel in panels))
+        self.assertEqual(len(selections[day]), 12)
+        self.assertEqual(odds_requests, 12)
+        self.assertEqual(len(odds_calls), 12)
         self.assertTrue(
-            all(call.args[1]["markets"] == "h2h" for call in odds_calls)
+            all(call.args[1]["markets"] == "h2h,double_chance,totals,alternate_totals"
+                for call in odds_calls)
         )
+        self.assertEqual(
+            len({fixture_key(item.home, item.away) for item in selections[day]}),
+            12,
+        )
+        daily_types = {}
+        for item in selections[day]:
+            key = market_type(item.pick)
+            daily_types[key] = daily_types.get(key, 0) + 1
+        self.assertTrue(all(count <= 4 for count in daily_types.values()))
+        panels = build_daily_panels(selections[day], {})
+        self.assertEqual([len(panel.selections) for panel in panels], [4, 4, 4])
+        self.assertTrue(
+            all(call.args[1]["markets"] == "h2h,double_chance,totals,alternate_totals"
+                for call in odds_calls)
+        )
+
+    def test_global_budget_prioritizes_today_before_tomorrow(self):
+        days = [date(2026, 11, 26), date(2026, 11, 27)]
+        picks = []
+        events = []
+        today_event_ids = set()
+        for day_index, match_date in enumerate(days):
+            for index in range(12):
+                event_id = f"day-{day_index}-{index}"
+                commence_time = f"{match_date.isoformat()}T17:{index:02d}:00Z"
+                event = {
+                    "utcDate": commence_time,
+                    "homeTeam": {"name": f"Home {event_id}"},
+                    "awayTeam": {"name": f"Away {event_id}"},
+                }
+                picks.append(
+                    StatisticalPick(
+                        event=event,
+                        sport_key="soccer_epl",
+                        pick="Vainqueur 1",
+                        market="h2h",
+                        outcome="home",
+                        point=None,
+                        confidence=0.8,
+                    )
+                )
+                events.append(
+                    {
+                        "id": event_id,
+                        "home_team": f"Home {event_id}",
+                        "away_team": f"Away {event_id}",
+                        "commence_time": commence_time,
+                    }
+                )
+                if day_index == 0:
+                    today_event_ids.add(event_id)
+
+        def fake_api_get(path, params, api_key, retry_rate_limit=True):
+            if path.endswith("/events"):
+                return events, {}
+            event_id = path.rsplit("/", 2)[-2]
+            event = next(item for item in events if item["id"] == event_id)
+            return {**event, "bookmakers": []}, {}
+
+        with patch("generate_pronos.api_get", side_effect=fake_api_get) as api_get:
+            _, _, odds_requests = verify_statistical_picks(
+                "odds-key",
+                picks,
+                days,
+                datetime(2026, 11, 25, 12, tzinfo=timezone.utc),
+                {"soccer_epl": ("Football", "Premier League")},
+            )
+
+        odds_calls = [
+            item for item in api_get.call_args_list if "/odds" in item.args[0]
+        ]
+        verified_event_ids = {
+            item.args[0].rsplit("/", 2)[-2] for item in odds_calls
+        }
+        self.assertEqual(odds_requests, 12)
+        self.assertEqual(verified_event_ids, today_event_ids)
 
 
 class FallbackTests(unittest.TestCase):
@@ -560,19 +774,25 @@ class FallbackTests(unittest.TestCase):
             [item.args[0].split("/")[2] for item in odds_calls],
             priority[:3],
         )
-        self.assertTrue(all(item.args[1]["markets"] == "h2h,totals" for item in odds_calls))
+        self.assertTrue(
+            all(
+                item.args[1]["markets"]
+                == "h2h,double_chance,totals,alternate_totals"
+                for item in odds_calls
+            )
+        )
         self.assertEqual(sum(map(len, selections.values())), 12)
         self.assertEqual(set(selections), {days[0]})
         self.assertTrue(
             all(
-                1.20 <= item.odds <= 1.60
+                1.18 <= item.odds <= 1.75
                 for day in selections.values()
                 for item in day
             )
         )
         self.assertEqual(remaining, ["10"] * 3)
 
-    def test_fallback_never_exceeds_ten_paid_odds_requests(self):
+    def test_fallback_never_exceeds_twelve_paid_odds_requests(self):
         day = date(2026, 11, 26)
         now = datetime(2026, 11, 26, 8, tzinfo=timezone.utc)
         sports = {
@@ -612,13 +832,13 @@ class FallbackTests(unittest.TestCase):
                 "odds-key", [day], now, max_odds_requests=20
             )
 
-        self.assertEqual(request_count, 10)
+        self.assertEqual(request_count, 12)
         self.assertEqual(
             sum(
                 call.args[0].endswith("/odds")
                 for call in api_get.call_args_list
             ),
-            10,
+            12,
         )
 
     def test_main_triggers_fallback_when_a_day_has_no_statistical_matches(self):
@@ -642,9 +862,9 @@ class FallbackTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         self.assertEqual(fallback.call_args.args[1], verify.call_args.args[2])
-        self.assertEqual(verify.call_args.kwargs["max_odds_requests"], 10)
+        self.assertEqual(verify.call_args.kwargs["max_odds_requests"], 12)
         self.assertFalse(verify.call_args.kwargs["retry_rate_limit"])
-        self.assertEqual(fallback.call_args.kwargs["max_odds_requests"], 10)
+        self.assertEqual(fallback.call_args.kwargs["max_odds_requests"], 12)
         self.assertIn("Mode de secours", output.getvalue())
 
     def test_main_reserves_paid_requests_for_filling_incomplete_panels(self):
@@ -675,16 +895,16 @@ class FallbackTests(unittest.TestCase):
             result = main()
 
         self.assertEqual(result, 0)
-        self.assertEqual(verify.call_args.kwargs["max_odds_requests"], 7)
-        self.assertEqual(fallback.call_args.kwargs["max_odds_requests"], 3)
+        self.assertEqual(verify.call_args.kwargs["max_odds_requests"], 9)
+        self.assertEqual(fallback.call_args.kwargs["max_odds_requests"], 5)
 
     def test_main_skips_fallback_when_pronostics_exist_today(self):
         output = StringIO()
         today = datetime.now(timezone.utc).astimezone(TIMEZONE).date()
         tomorrow = today + timedelta(days=1)
         selections = {
-            today: [selection(f"today-{index}") for index in range(12)],
-            tomorrow: [selection(f"tomorrow-{index}") for index in range(12)],
+            today: diverse_selections("today", 12),
+            tomorrow: diverse_selections("tomorrow", 12),
         }
         with patch.dict(
             "os.environ",
@@ -911,7 +1131,7 @@ class PanelTests(unittest.TestCase):
         }
         candidates = [
             selection("existing", probability=0.9),
-            *[selection(f"new-{index}", probability=0.8 - index * 0.01) for index in range(12)],
+            *diverse_selections("new", 12, probability=0.8),
         ]
         candidates[0] = replace(
             candidates[0], home="Home existing", away="Away existing"
@@ -926,15 +1146,9 @@ class PanelTests(unittest.TestCase):
         )
 
     def test_daily_panels_use_two_basketball_picks_when_football_is_sparse(self):
-        candidates = [selection(f"f-{index}") for index in range(6)]
+        candidates = diverse_selections("f", 6)
         candidates.extend(
-            selection(
-                f"b-{index}",
-                sport="Basketball",
-                probability=0.80,
-                odds=1.30,
-            )
-            for index in range(6)
+            diverse_selections("b", 6, sport="Basketball", probability=0.80, odds=1.30)
         )
 
         panels = build_daily_panels(candidates, {})
@@ -1065,8 +1279,8 @@ class PanelTests(unittest.TestCase):
             for request in api_get.call_args_list
             if request.args[0].endswith("/odds")
         ]
-        self.assertEqual(request_count, 10)
-        self.assertEqual(len(odds_calls), 10)
+        self.assertEqual(request_count, 12)
+        self.assertEqual(len(odds_calls), 12)
 
     def test_sheet_merge_keeps_recent_history_and_locked_matches(self):
         now = datetime(2026, 11, 24, 8, tzinfo=timezone.utc)
@@ -1128,6 +1342,54 @@ class PanelTests(unittest.TestCase):
 
         self.assertEqual(len(merged), 14)
         self.assertEqual(merged[1:], existing[1:] + [generated[2]])
+
+    def test_sheet_merge_replaces_only_an_incomplete_day_with_twelve_new_picks(self):
+        day = date(2026, 11, 23)
+        now = datetime(2026, 11, 23, 0, tzinfo=timezone.utc)
+        existing = [
+            list(SHEET_HEADERS),
+            [
+                day.isoformat(), "1", "À venir", "Football", "Premier League",
+                "Old - Match", "Vainqueur 1", "1,30", "20:00",
+                "1,30", "", "",
+            ],
+        ]
+        picks = diverse_selections("replacement", 12)
+        panels = build_daily_panels(picks, {})
+        generated = panels_to_sheet_rows(panels)
+
+        merged = merge_sheet_rows(
+            existing, generated, now, replace_dates={day}
+        )
+
+        self.assertEqual(len(merged), 13)
+        self.assertNotIn("Old - Match", [row[5] for row in merged[1:]])
+        self.assertEqual(
+            [sum(row[1] == panel for row in merged[1:]) for panel in ("1", "2", "3")],
+            [4, 4, 4],
+        )
+
+    def test_sheet_merge_keeps_old_rows_when_replacement_is_still_incomplete(self):
+        day = date(2026, 11, 23)
+        now = datetime(2026, 11, 23, 0, tzinfo=timezone.utc)
+        existing = [
+            list(SHEET_HEADERS),
+            [
+                day.isoformat(), "1", "À venir", "Football", "Premier League",
+                "Old - Match", "Vainqueur 1", "1,30", "20:00",
+                "1,30", "", "",
+            ],
+        ]
+        generated = panels_to_sheet_rows(
+            [Panel(number=1, selections=diverse_selections("new", 1))]
+        )
+
+        merged = merge_sheet_rows(
+            existing, generated, now, replace_dates={day}
+        )
+
+        self.assertIn("Old - Match", [row[5] for row in merged[1:]])
+        self.assertIn("Home new-0 - Away new-0", [row[5] for row in merged[1:]])
 
     def test_sheet_rows_match_pwa_columns_and_time_format(self):
         panels = [Panel(number=1, selections=[selection("f-1")]),
