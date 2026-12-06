@@ -451,6 +451,13 @@ class StatisticalAnalysisTests(unittest.TestCase):
             ("1899 Hoffenheim", "Hoffenheim"),
             ("AS Roma", "Roma"),
             ("Sporting SC", "Sporting"),
+            ("Olympique de Marseille", "Marseille"),
+            ("OGC Nice", "Nice"),
+            ("Parma Calcio 1913", "Parma"),
+            ("GD Chaves", "Chaves"),
+            ("RCD Espanyol", "Espanyol"),
+            ("UD Almeria", "Almeria"),
+            ("Dynamo Dresden '05", "Dynamo Dresden"),
         ]
         for football_data_name, odds_name in examples:
             with self.subTest(football_data_name=football_data_name):
@@ -620,6 +627,9 @@ class StatisticalAnalysisTests(unittest.TestCase):
         self.assertEqual(odds_requests, 12)
         self.assertEqual(len(odds_calls), 12)
         self.assertTrue(
+            all("/events/" in call.args[0] for call in odds_calls)
+        )
+        self.assertTrue(
             all(call.args[1]["markets"] == "h2h,double_chance,totals,alternate_totals"
                 for call in odds_calls)
         )
@@ -638,6 +648,71 @@ class StatisticalAnalysisTests(unittest.TestCase):
             all(call.args[1]["markets"] == "h2h,double_chance,totals,alternate_totals"
                 for call in odds_calls)
         )
+
+    def test_http_error_for_one_event_does_not_stop_later_candidates(self):
+        day = date(2026, 11, 26)
+        picks = []
+        events = []
+        for index in range(2):
+            event = {
+                "id": f"event-{index}",
+                "home_team": f"Home {index}",
+                "away_team": f"Away {index}",
+                "commence_time": "2026-11-26T17:00:00Z",
+            }
+            events.append(event)
+            picks.append(
+                StatisticalPick(
+                    event={
+                        "utcDate": event["commence_time"],
+                        "homeTeam": {"name": event["home_team"]},
+                        "awayTeam": {"name": event["away_team"]},
+                    },
+                    sport_key="soccer_epl",
+                    pick="Vainqueur 1",
+                    market="h2h",
+                    outcome="home",
+                    point=None,
+                    confidence=0.9 - index * 0.1,
+                )
+            )
+
+        def fake_api_get(path, params, api_key, retry_rate_limit=True):
+            if path.endswith("/events"):
+                return events, {}
+            event_id = path.rsplit("/", 2)[-2]
+            event = next(item for item in events if item["id"] == event_id)
+            if event_id == "event-0":
+                raise RuntimeError("The Odds API a renvoyé HTTP 422")
+            return {
+                **event,
+                "bookmakers": [
+                    {
+                        "markets": [
+                            {
+                                "key": "h2h",
+                                "outcomes": [
+                                    {"name": event["home_team"], "price": 1.30},
+                                    {"name": "Draw", "price": 4.0},
+                                    {"name": event["away_team"], "price": 4.0},
+                                ],
+                            }
+                        ]
+                    }
+                ],
+            }, {}
+
+        with patch("generate_pronos.api_get", side_effect=fake_api_get):
+            selections, _, odds_requests = verify_statistical_picks(
+                "odds-key",
+                picks,
+                [day],
+                datetime(2026, 11, 25, 12, tzinfo=timezone.utc),
+                {"soccer_epl": ("Football", "Premier League")},
+            )
+
+        self.assertEqual(odds_requests, 2)
+        self.assertEqual([item.event_id for item in selections[day]], ["event-1"])
 
     def test_global_budget_prioritizes_today_before_tomorrow(self):
         days = [date(2026, 11, 26), date(2026, 11, 27)]
@@ -750,29 +825,33 @@ class FallbackTests(unittest.TestCase):
                 events.append(event)
             events_by_sport[sport_key] = events
 
-        def fake_api_get(path, params, api_key):
+        def fake_api_get(path, params, api_key, retry_rate_limit=True):
             sport_key = path.split("/")[2]
             if path.endswith("/events"):
                 return events_by_sport.get(sport_key, []), {}
-            return events_by_sport.get(sport_key, []), {
-                "x-requests-remaining": "10"
-            }
+            event_id = path.rsplit("/", 2)[-2]
+            event = next(
+                event
+                for event in events_by_sport[sport_key]
+                if event["id"] == event_id
+            )
+            return event, {"x-requests-remaining": "10"}
 
         with patch("generate_pronos.active_sports", return_value=sports), patch(
             "generate_pronos.api_get", side_effect=fake_api_get
         ) as api_get:
             selections, remaining, request_count = fetch_fallback_selections(
-                "odds-key", days, now, max_odds_requests=10
+                "odds-key", days, now, max_odds_requests=12
             )
 
         odds_calls = [
             item for item in api_get.call_args_list
             if item.args[0].endswith("/odds")
         ]
-        self.assertEqual(request_count, 3)
+        self.assertEqual(request_count, 12)
         self.assertEqual(
             [item.args[0].split("/")[2] for item in odds_calls],
-            priority[:3],
+            [priority[index // 4] for index in range(12)],
         )
         self.assertTrue(
             all(
@@ -781,6 +860,7 @@ class FallbackTests(unittest.TestCase):
                 for item in odds_calls
             )
         )
+        self.assertTrue(all("/events/" in item.args[0] for item in odds_calls))
         self.assertEqual(sum(map(len, selections.values())), 12)
         self.assertEqual(set(selections), {days[0]})
         self.assertTrue(
@@ -790,7 +870,7 @@ class FallbackTests(unittest.TestCase):
                 for item in day
             )
         )
-        self.assertEqual(remaining, ["10"] * 3)
+        self.assertEqual(remaining, ["10"] * 12)
 
     def test_fallback_never_exceeds_twelve_paid_odds_requests(self):
         day = date(2026, 11, 26)
@@ -822,7 +902,7 @@ class FallbackTests(unittest.TestCase):
             "commence_time": "2026-11-26T17:00:00Z",
         }
 
-        def fake_api_get(path, params, api_key):
+        def fake_api_get(path, params, api_key, retry_rate_limit=True):
             return ([event], {}) if path.endswith("/events") else ([], {})
 
         with patch("generate_pronos.active_sports", return_value=sports), patch(
@@ -863,7 +943,6 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(fallback.call_args.args[1], verify.call_args.args[2])
         self.assertEqual(verify.call_args.kwargs["max_odds_requests"], 12)
-        self.assertFalse(verify.call_args.kwargs["retry_rate_limit"])
         self.assertEqual(fallback.call_args.kwargs["max_odds_requests"], 12)
         self.assertIn("Mode de secours", output.getvalue())
 
@@ -895,7 +974,7 @@ class FallbackTests(unittest.TestCase):
             result = main()
 
         self.assertEqual(result, 0)
-        self.assertEqual(verify.call_args.kwargs["max_odds_requests"], 9)
+        self.assertEqual(verify.call_args.kwargs["max_odds_requests"], 12)
         self.assertEqual(fallback.call_args.kwargs["max_odds_requests"], 5)
 
     def test_main_skips_fallback_when_pronostics_exist_today(self):
@@ -1170,7 +1249,7 @@ class PanelTests(unittest.TestCase):
         event = event_fixture()
         event["commence_time"] = "2026-11-24T17:00:00Z"
 
-        def fake_api_get(path, params, api_key):
+        def fake_api_get(path, params, api_key, retry_rate_limit=True):
             return ([event], {}) if path.endswith("/events") else ([event], {})
 
         output = StringIO()
@@ -1208,7 +1287,7 @@ class PanelTests(unittest.TestCase):
                         outcome["name"] = event["away_team"]
             events.append(event)
 
-        def fake_api_get(path, params, api_key):
+        def fake_api_get(path, params, api_key, retry_rate_limit=True):
             return (events, {}) if path.endswith("/events") else (events, {"x-requests-remaining": "499"})
 
         with patch("generate_pronos.api_get", side_effect=fake_api_get) as api_get:
@@ -1224,6 +1303,11 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(request_count, 1)
         self.assertEqual(remaining, ["499"])
         self.assertEqual(api_get.call_count, 2)
+        odds_call = next(
+            request for request in api_get.call_args_list
+            if request.args[0].endswith("/odds")
+        )
+        self.assertEqual(odds_call.args[1]["markets"], "h2h,totals")
 
     def test_daily_fetch_skips_any_date_already_present_in_sheets(self):
         match_date = datetime(2026, 11, 24, 12, tzinfo=timezone.utc).date()
@@ -1262,7 +1346,7 @@ class PanelTests(unittest.TestCase):
         }
         event = event_fixture()
 
-        def fake_api_get(path, params, api_key):
+        def fake_api_get(path, params, api_key, retry_rate_limit=True):
             return ([event], {}) if path.endswith("/events") else ([], {})
 
         with patch("generate_pronos.api_get", side_effect=fake_api_get) as api_get:

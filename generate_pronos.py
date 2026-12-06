@@ -28,6 +28,7 @@ FOOTBALL_DATA_API_BASE = "https://api.football-data.org/v4"
 TIMEZONE = ZoneInfo("Africa/Douala")
 MARKETS = ("h2h", "double_chance", "totals", "alternate_totals")
 NON_SOCCER_MARKETS = ("h2h", "totals")
+GENERAL_ODDS_MARKETS = ("h2h", "totals")
 API_REQUEST_DELAY = 1.2
 API_RATE_LIMIT_RETRY_DELAY = 3
 MIN_ODDS = 1.18
@@ -134,7 +135,6 @@ FALLBACK_SPORT_KEYS = (
     "basketball_nba",
 )
 MAX_ODDS_REQUESTS_PER_RUN = 12
-FALLBACK_ODDS_REQUEST_RESERVE = 3
 MAX_STATISTICAL_PICKS_PER_DAY = 12
 MAX_PICKS_PER_MARKET_TYPE = 4
 TEAM_MATCH_HISTORY_LIMIT = 500
@@ -462,14 +462,18 @@ def fetch_statistical_picks(
         return []
     start, _ = date_window(target_dates[0], now)
     _, final_day = date_window(target_dates[-1], now)
-    fixtures_payload = football_data_get(
-        "/matches",
-        {
-            "dateFrom": start.date().isoformat(),
-            "dateTo": final_day.date().isoformat(),
-        },
-        api_key,
-    )
+    try:
+        fixtures_payload = football_data_get(
+            "/matches",
+            {
+                "dateFrom": start.date().isoformat(),
+                "dateTo": final_day.date().isoformat(),
+            },
+            api_key,
+        )
+    except RuntimeError as exc:
+        print(f"Information : impossible de charger les matchs football-data.org : {exc}")
+        return []
     if not isinstance(fixtures_payload, dict) or not isinstance(
         fixtures_payload.get("matches"), list
     ):
@@ -501,31 +505,38 @@ def fetch_statistical_picks(
         history_start = min(season_starts) if season_starts else (
             now.astimezone(TIMEZONE).date() - timedelta(days=120)
         ).isoformat()
-        standings = football_data_get(
-            f"/competitions/{competition_code}/standings", {}, api_key
-        )
-        if not isinstance(standings, dict):
-            raise RuntimeError(
-                f"Réponse inattendue de l’API football-data.org pour "
-                f"{competition_code}/standings."
+        try:
+            standings = football_data_get(
+                f"/competitions/{competition_code}/standings", {}, api_key
             )
-        history = football_data_get(
-            f"/competitions/{competition_code}/matches",
-            {
-                "dateFrom": history_start,
-                "dateTo": history_end,
-                "status": "FINISHED",
-                "limit": str(TEAM_MATCH_HISTORY_LIMIT),
-            },
-            api_key,
-        )
-        if not isinstance(history, dict) or not isinstance(
-            history.get("matches"), list
-        ):
-            raise RuntimeError(
-                f"Réponse inattendue de l’API football-data.org pour "
-                f"{competition_code}/matches."
+            if not isinstance(standings, dict):
+                raise RuntimeError(
+                    f"Réponse inattendue de l’API football-data.org pour "
+                    f"{competition_code}/standings."
+                )
+            history = football_data_get(
+                f"/competitions/{competition_code}/matches",
+                {
+                    "dateFrom": history_start,
+                    "dateTo": history_end,
+                    "status": "FINISHED",
+                    "limit": str(TEAM_MATCH_HISTORY_LIMIT),
+                },
+                api_key,
             )
+            if not isinstance(history, dict) or not isinstance(
+                history.get("matches"), list
+            ):
+                raise RuntimeError(
+                    f"Réponse inattendue de l’API football-data.org pour "
+                    f"{competition_code}/matches."
+                )
+        except RuntimeError as exc:
+            print(
+                f"Information : ligue football-data.org {competition_code} "
+                f"ignorée après erreur : {exc}"
+            )
+            continue
         stats = team_statistics(standings, history["matches"])
         league_size = max(len(stats), 2)
         for fixture in competition_fixtures:
@@ -735,9 +746,14 @@ def fetch_daily_panels(
                 "commenceTimeFrom": iso_utc(start),
                 "commenceTimeTo": iso_utc(end),
             }
-            event_payload, _ = api_get(
-                f"/sports/{sport_key}/events", params, api_key
-            )
+            try:
+                event_payload, _ = api_get(
+                    f"/sports/{sport_key}/events", params, api_key
+                )
+            except RuntimeError as exc:
+                print(f"Information : ligue {sport_key} ignorée : {exc}")
+                sport_stats.append((sport_key, 0))
+                continue
             if not isinstance(event_payload, list):
                 raise RuntimeError(
                     f"Réponse inattendue de l’API pour {sport_key}/events."
@@ -746,16 +762,23 @@ def fetch_daily_panels(
                 sport_stats.append((sport_key, 0))
                 continue
 
+            odds_requests += 1
             odds_params = {
                 **params,
                 "regions": "eu",
-                "markets": ",".join(requested_markets(sport_key)),
+                "markets": ",".join(GENERAL_ODDS_MARKETS),
                 "oddsFormat": "decimal",
             }
-            odds_payload, headers = api_get(
-                f"/sports/{sport_key}/odds", odds_params, api_key
-            )
-            odds_requests += 1
+            try:
+                odds_payload, headers = api_get(
+                    f"/sports/{sport_key}/odds",
+                    odds_params,
+                    api_key,
+                    retry_rate_limit=False,
+                )
+            except RuntimeError as exc:
+                print(f"Information : cotes de la ligue {sport_key} ignorées : {exc}")
+                continue
             if not isinstance(odds_payload, list):
                 raise RuntimeError(
                     f"Réponse inattendue de l’API pour {sport_key}/odds."
@@ -1054,7 +1077,9 @@ def _team_match_score(first: str, second: str) -> float:
     def cleaned(value: str) -> str:
         words = re.sub(r"[^a-z0-9]+", " ", normalized(value)).split()
         club_markers = {
-            "fc", "cf", "ac", "as", "sc", "afc", "club", "1909", "1899", "04"
+            "olympique", "de", "ogc", "calcio", "gd", "cf", "sc", "sv",
+            "fc", "ac", "as", "us", "rc", "rcd", "ud", "sd", "afc",
+            "club", "1909", "1913", "1899", "05", "04",
         }
         while words and words[0] in club_markers:
             words.pop(0)
@@ -1244,7 +1269,6 @@ def verify_statistical_picks(
     now: datetime,
     sports: dict[str, tuple[str, str]],
     max_odds_requests: int | None = None,
-    retry_rate_limit: bool = True,
     max_picks_by_date: dict[date, int] | None = None,
     initial_market_counts_by_date: dict[date, dict[str, int]] | None = None,
 ) -> tuple[dict[date, list[Selection]], list[str], int]:
@@ -1297,15 +1321,19 @@ def verify_statistical_picks(
         start, _ = date_window(target_dates[0], now)
         _, end = date_window(target_dates[-1], now)
         for sport_key in dict.fromkeys(pick.sport_key for pick in selected_picks):
-            payload, _ = api_get(
-                f"/sports/{sport_key}/events",
-                {
-                    "dateFormat": "iso",
-                    "commenceTimeFrom": iso_utc(start),
-                    "commenceTimeTo": iso_utc(end),
-                },
-                api_key,
-            )
+            try:
+                payload, _ = api_get(
+                    f"/sports/{sport_key}/events",
+                    {
+                        "dateFormat": "iso",
+                        "commenceTimeFrom": iso_utc(start),
+                        "commenceTimeTo": iso_utc(end),
+                    },
+                    api_key,
+                )
+            except RuntimeError as exc:
+                print(f"Information : événements de la ligue {sport_key} ignorés : {exc}")
+                continue
             if not isinstance(payload, list):
                 raise RuntimeError(
                     f"Réponse inattendue de l’API pour {sport_key}/events."
@@ -1351,17 +1379,23 @@ def verify_statistical_picks(
             if not event_id:
                 continue
             used_event_ids.add(event_id)
-            odds_payload, headers = api_get(
-                f"/sports/{reference.sport_key}/events/{event_id}/odds",
-                {
-                    "regions": "eu",
-                    "markets": ",".join(requested_markets(reference.sport_key)),
-                    "oddsFormat": "decimal",
-                },
-                api_key,
-                retry_rate_limit=retry_rate_limit,
-            )
             odds_requests += 1
+            try:
+                odds_payload, headers = api_get(
+                    f"/sports/{reference.sport_key}/events/{event_id}/odds",
+                    {
+                        "regions": "eu",
+                        "markets": ",".join(requested_markets(reference.sport_key)),
+                        "oddsFormat": "decimal",
+                    },
+                    api_key,
+                    retry_rate_limit=False,
+                )
+            except RuntimeError as exc:
+                print(
+                    f"Information : vérification du match {event_id} ignorée : {exc}"
+                )
+                continue
             if headers.get("x-requests-remaining") is not None:
                 remaining.append(headers["x-requests-remaining"])
             if isinstance(odds_payload, list):
@@ -1438,7 +1472,11 @@ def fetch_fallback_selections(
 ) -> tuple[dict[date, list[Selection]], list[str], int]:
     """Fetch free event lists and fill panels with bounded league odds requests."""
     odds_limit = max(0, min(max_odds_requests, MAX_ODDS_REQUESTS_PER_RUN))
-    active = active_sports(api_key)
+    try:
+        active = active_sports(api_key)
+    except RuntimeError as exc:
+        print(f"Information : compétitions de secours indisponibles : {exc}")
+        return {}, [], 0
     sports = {key: active[key] for key in FALLBACK_SPORT_KEYS if key in active}
     if not sports:
         print("Information : aucune compétition complémentaire n’est active.")
@@ -1455,7 +1493,13 @@ def fetch_fallback_selections(
             "commenceTimeTo": iso_utc(end),
         }
         for sport_key in sports:
-            payload, _ = api_get(f"/sports/{sport_key}/events", params, api_key)
+            try:
+                payload, _ = api_get(
+                    f"/sports/{sport_key}/events", params, api_key
+                )
+            except RuntimeError as exc:
+                print(f"Information : événements de la ligue {sport_key} ignorés : {exc}")
+                continue
             if not isinstance(payload, list):
                 raise RuntimeError(
                     f"Réponse inattendue de l’API pour {sport_key}/events."
@@ -1492,84 +1536,84 @@ def fetch_fallback_selections(
 
     remaining_credits: list[str] = []
     odds_requests = 0
-    for sport_key in sports:
-        pending_dates = [
-            match_date
-            for match_date in target_dates
-            if panel_selection_count(match_date) < 12
-            and events_by_date.get(match_date, {}).get(sport_key)
-        ]
-        if not pending_dates:
-            continue
-        if odds_requests >= odds_limit:
-            break
-        windows = [date_window(match_date, now) for match_date in pending_dates]
-        start = min(window[0] for window in windows)
-        end = max(window[1] for window in windows)
-        payload, headers = api_get(
-            f"/sports/{sport_key}/odds",
-            {
-                "dateFormat": "iso",
-                "commenceTimeFrom": iso_utc(start),
-                "commenceTimeTo": iso_utc(end),
-                "regions": "eu",
-                "markets": ",".join(requested_markets(sport_key)),
-                "oddsFormat": "decimal",
-            },
-            api_key,
-        )
-        odds_requests += 1
-        if headers.get("x-requests-remaining") is not None:
-            remaining_credits.append(headers["x-requests-remaining"])
-        if not isinstance(payload, list):
-            raise RuntimeError(
-                f"Réponse inattendue de l’API pour {sport_key}/odds."
-            )
-        for match_date in pending_dates:
-            start, end = date_window(match_date, now)
-            event_ids = {
-                str(event["id"])
-                for event in events_by_date[match_date][sport_key]
-            }
-            sport_events = [
-                {**event, "sport_key": sport_key}
-                for event in payload
-                if isinstance(event, dict)
-                and str(event.get("id", "")) in event_ids
-                and is_in_window(event.get("commence_time"), start, end)
-            ]
-            existing_market_counts: dict[tuple[str, str], int] = {}
-            for rows in (existing_panels_by_date or {}).get(
-                match_date, {}
-            ).values():
-                for row in rows:
-                    if len(row) <= 6:
+    for match_date in target_dates:
+        for sport_key in sports:
+            candidates = events_by_date.get(match_date, {}).get(sport_key, [])
+            for event in candidates:
+                if panel_selection_count(match_date) >= 12:
+                    break
+                if odds_requests >= odds_limit:
+                    break
+                event_id = str(event.get("id", ""))
+                if not event_id:
+                    continue
+                odds_requests += 1
+                try:
+                    odds_event, headers = api_get(
+                        f"/sports/{sport_key}/events/{event_id}/odds",
+                        {
+                            "regions": "eu",
+                            "markets": ",".join(requested_markets(sport_key)),
+                            "oddsFormat": "decimal",
+                        },
+                        api_key,
+                        retry_rate_limit=False,
+                    )
+                except RuntimeError as exc:
+                    print(
+                        f"Information : vérification du match {event_id} ignorée : {exc}"
+                    )
+                    continue
+                if headers.get("x-requests-remaining") is not None:
+                    remaining_credits.append(headers["x-requests-remaining"])
+                if isinstance(odds_event, list):
+                    odds_event = next(
+                        (item for item in odds_event if isinstance(item, dict)), None
+                    )
+                if not isinstance(odds_event, dict):
+                    print(
+                        f"Information : réponse de cotes invalide pour le match {event_id}."
+                    )
+                    continue
+                odds_event = {**odds_event, "sport_key": sport_key}
+                existing_market_counts: dict[tuple[str, str], int] = {}
+                for rows in (existing_panels_by_date or {}).get(
+                    match_date, {}
+                ).values():
+                    for row in rows:
+                        if len(row) <= 6:
+                            continue
+                        type_key = (
+                            match_date.isoformat(),
+                            market_type(row[6]),
+                        )
+                        existing_market_counts[type_key] = (
+                            existing_market_counts.get(type_key, 0) + 1
+                        )
+                for existing_selection in combined_selections[match_date]:
+                    local_date = existing_selection.commence_time.astimezone(
+                        TIMEZONE
+                    ).date().isoformat()
+                    type_key = (local_date, market_type(existing_selection.pick))
+                    existing_market_counts[type_key] = (
+                        existing_market_counts.get(type_key, 0) + 1
+                    )
+                selections = selections_from_events(
+                    [odds_event], sports, existing_market_counts
+                )
+                for selection in selections:
+                    current_count = panel_selection_count(match_date)
+                    combined_selections[match_date].append(selection)
+                    if panel_selection_count(match_date) == current_count:
+                        combined_selections[match_date].pop()
                         continue
+                    selections_by_date.setdefault(match_date, []).append(selection)
                     type_key = (
-                        match_date.isoformat(),
-                        market_type(row[6]),
+                        match_date.isoformat(), market_type(selection.pick)
                     )
                     existing_market_counts[type_key] = (
                         existing_market_counts.get(type_key, 0) + 1
                     )
-            for existing_selection in combined_selections[match_date]:
-                local_date = existing_selection.commence_time.astimezone(
-                    TIMEZONE
-                ).date().isoformat()
-                type_key = (local_date, market_type(existing_selection.pick))
-                existing_market_counts[type_key] = (
-                    existing_market_counts.get(type_key, 0) + 1
-                )
-            for selection in selections_from_events(
-                sport_events, sports, existing_market_counts
-            ):
-                current_count = panel_selection_count(match_date)
-                combined_selections[match_date].append(selection)
-                if panel_selection_count(match_date) == current_count:
-                    combined_selections[match_date].pop()
-                    continue
-                selections_by_date.setdefault(match_date, []).append(selection)
-                if panel_selection_count(match_date) == 12:
                     break
     return selections_by_date, remaining_credits, odds_requests
 
@@ -2429,19 +2473,8 @@ def main() -> int:
                 f"{match_date.isoformat()} : {day_count} match(s) "
                 "analysé(s) statistiquement."
             )
-        fallback_may_be_needed = (
-            today in missing_dates and analyzed_by_date.get(today, 0) == 0
-        )
         odds_budget = MAX_ODDS_REQUESTS_PER_RUN
-        verification_budget = max(
-            0,
-            odds_budget
-            - (
-                min(FALLBACK_ODDS_REQUEST_RESERVE, odds_budget)
-                if statistical_picks
-                else 0
-            ),
-        )
+        verification_budget = odds_budget
         picks_needed = {
             match_date: (
                 MAX_STATISTICAL_PICKS_PER_DAY
@@ -2478,7 +2511,6 @@ def main() -> int:
             now,
             SPORTS,
             max_odds_requests=verification_budget,
-            retry_rate_limit=not fallback_may_be_needed,
             max_picks_by_date=picks_needed,
             initial_market_counts_by_date=existing_market_counts,
         )
